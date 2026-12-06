@@ -8,6 +8,19 @@
 
 use libc;
 
+extern "C" {
+    fn session_mock_boot(
+        bus_address: *const libc::c_char,
+        system_bus: bool,
+        config_file: *const libc::c_char,
+    ) -> libc::c_int;
+    fn session_mock_supervise(
+        launcher_pid: libc::c_int,
+        controller_pid: libc::c_int,
+        wait_status: *mut libc::c_int,
+    ) -> libc::c_int;
+}
+
 /// Command-line Interface
 ///
 /// This structure provides all command-line handling, which currently means
@@ -40,6 +53,7 @@ pub struct Session {
     listener: Option<String>,
     bus: Option<std::process::Child>,
     ctrl: Option<std::process::Child>,
+    mock: bool,
 }
 
 impl Cli {
@@ -124,12 +138,14 @@ impl Cli {
         let mut root_flag_dbus_broker: Option<&osi::compat::OsStr> = None;
         let mut root_flag_dbus_daemon: Option<&osi::compat::OsStr> = None;
         let mut root_flag_help = help.flag();
+        let mut root_flag_version = false;
 
         let mut root_flags = args::FlagSet::with([
             args::Flag::with("config-file", args::FlagMode::Parse, &mut root_flag_config_file, Some("Path to the config file of the message broker")),
             args::Flag::with("dbus-broker", args::FlagMode::Parse, &mut root_flag_dbus_broker, Some("Name or path of the dbus-broker executable")),
             args::Flag::with("dbus-daemon", args::FlagMode::Parse, &mut root_flag_dbus_daemon, Some("Name or path of the dbus-daemon executable")),
             args::Flag::with("help", args::FlagMode::Set, &mut root_flag_help, Some("Show usage information and exit")),
+            args::Flag::with("version", args::FlagMode::Set, &mut root_flag_version, Some("Print the version and exit")),
         ]);
         let mut commands = args::CommandSet::with([
             args::Command::with(&[], &mut root_params, &mut root_flags, None),
@@ -160,6 +176,14 @@ impl Cli {
             Err(()) => return Err(Self::ERROR_SELF),
             Ok(true) => return Ok(None),
             Ok(false) => {},
+        }
+
+        if root_flag_version {
+            <std::io::Stdout as std::io::Write>::write_fmt(
+                &mut std::io::stdout(),
+                format_args!("dbus-run-session (dbus-broker-session)\n"),
+            ).expect("STDOUT must be writable");
+            return Ok(None);
         }
 
         let v_config_file = root_flag_config_file.map(|v| v.as_osstr().to_owned());
@@ -448,8 +472,8 @@ impl Config {
         Ok((handle, None))
     }
 
-    // Create a random bus address for dbus-broker.
-    fn db_address() -> String {
+    // Create a random socket-name suffix, like dbus-daemon(1) does.
+    fn db_address_suffix() -> String {
         let random: &[u8; 16] = unsafe {
             let p = libc::getauxval(libc::AT_RANDOM) as *const [u8; 16];
             assert!(!p.is_null());
@@ -457,7 +481,7 @@ impl Config {
         };
 
         format!(
-            "/tmp/dbus-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             random[0],
             random[1],
             random[2],
@@ -469,12 +493,24 @@ impl Config {
         )
     }
 
+    // Create a random bus address for dbus-broker.
+    fn db_address() -> String {
+        format!("/tmp/dbus-{}", Self::db_address_suffix())
+    }
+
     // Create the listener socket for dbus-broker, using a random bus address.
     fn db_listener(addr: &String) -> Result<std::os::fd::OwnedFd, u8> {
         let listener = std::os::unix::net::UnixListener::bind(addr).map_err(
             |v| Cli::error_self(format_args!("Cannot create listener socket {}: {}", addr, v)),
         )?;
 
+        Self::listener_fd(listener)
+    }
+
+    // Turn a listener socket into a file-descriptor inherited by the launcher.
+    fn listener_fd(
+        listener: std::os::unix::net::UnixListener,
+    ) -> Result<std::os::fd::OwnedFd, u8> {
         let fd = unsafe {
             <
                     std::os::fd::OwnedFd as std::os::fd::FromRawFd
@@ -496,27 +532,29 @@ impl Config {
         Ok(fd)
     }
 
-    // Spawn dbus-broker and perform initial setup routines.
-    fn db_spawn(&self) -> Result<(std::process::Child, Option<String>), u8> {
-        // Assemble the dbus-broker-launch cmdline.
-        let arg0_default: std::ffi::OsString = "dbus-broker-launch".to_string().into();
-        let arg0 = self.dbus_broker.as_ref().unwrap_or(&arg0_default);
+    // Spawn the dbus-broker launcher on a pre-bound listener socket.
+    //
+    // The listener socket is passed to the launcher as if it was
+    // socket-activated by systemd, via `LISTEN_FDS` and friends.
+    fn bus_spawn(
+        arg0: &std::ffi::OsStr,
+        scope: &str,
+        config_file: Option<&std::ffi::OsStr>,
+        listener_fd: std::os::fd::OwnedFd,
+    ) -> Result<std::process::Child, u8> {
         let mut cmd = std::process::Command::new(arg0);
 
         cmd.arg("--audit");
-        cmd.arg("--scope=user");
+        cmd.arg("--scope");
+        cmd.arg(scope);
 
-        if let Some(config_file) = self.config_file.as_ref() {
+        if let Some(config_file) = config_file {
             cmd.arg("--config-file");
             cmd.arg(config_file);
         }
 
         // Ensure the message broker is terminated on failure.
         Self::pdeathsig_sigterm(&mut cmd);
-
-        // Create the listener socket and clear FD_CLOEXEC.
-        let addr = Self::db_address();
-        let listener_fd = Self::db_listener(&addr)?;
 
         // Ensure `LISTEN_PID` is set to the child pid. This requires
         // allocations and `libc::setenv()` calls after `fork(2)`, but there
@@ -601,12 +639,25 @@ impl Config {
             |v| Cli::error_self(format_args!("Cannot execute dbus-broker launcher: {}", v)),
         )?;
 
-        // Set bus address for all following processes.
-        std::env::set_var(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={}", addr),
-        );
+        Ok(handle)
+    }
 
+    // Spawn dbus-broker and perform initial setup routines.
+    fn db_spawn(&self) -> Result<(std::process::Child, Option<String>), u8> {
+        let arg0 = self.dbus_broker.as_deref().unwrap_or(std::ffi::OsStr::new("dbus-broker-launch"));
+
+        // Create the listener socket and clear FD_CLOEXEC.
+        let addr = Self::db_address();
+        let listener_fd = Self::db_listener(&addr)?;
+
+        // The launcher must use the new bus as its regular bus, so it does
+        // not require an ambient session bus in constrained environments.
+        // Note that this must not use `Command::env()`, since any explicit
+        // environment modification makes the rust implementation ignore the
+        // `setenv()` calls of the pre-exec hooks.
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", addr));
+
+        let handle = Self::bus_spawn(arg0, "user", self.config_file.as_deref(), listener_fd)?;
         Ok((handle, Some(addr)))
     }
 
@@ -620,6 +671,44 @@ impl Config {
         )?;
 
         Ok(handle)
+    }
+
+    // Boot the systemd service mock on the given bus.
+    //
+    // The launcher requires an org.freedesktop.systemd1 service on its
+    // regular bus for service activation. Without an ambient session bus,
+    // we provide a mock on the new bus ourselves. This must happen before
+    // the session controller is spawned, so no activation can race the
+    // name acquisition.
+    fn mock_boot(address: &str, system: bool, config_file: Option<&std::ffi::OsStr>) -> bool {
+        let address = std::ffi::CString::new(address);
+        let config_file = config_file.map(
+            |v| std::ffi::CString::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::as_bytes(v)),
+        ).transpose();
+        let (address, config_file) = match (address, config_file) {
+            (Ok(a), Ok(c)) => (a, c),
+            _ => {
+                Cli::warning(format_args!("Invalid argument for systemd service mock"));
+                return false;
+            },
+        };
+
+        let r = unsafe {
+            session_mock_boot(
+                address.as_ptr(),
+                system,
+                config_file.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            )
+        };
+        if r < 0 {
+            Cli::warning(format_args!(
+                "Cannot provide systemd service mock: {}",
+                std::io::Error::from_raw_os_error(-r),
+            ));
+            false
+        } else {
+            true
+        }
     }
 
     /// Initiate a new session
@@ -637,6 +726,15 @@ impl Config {
             };
         session.listener = listener;
         session.bus = Some(bus);
+
+        if let Some(addr) = session.listener.as_ref() {
+            session.mock = Self::mock_boot(
+                &format!("unix:path={}", addr),
+                false,
+                self.config_file.as_deref(),
+            );
+        }
+
         session.ctrl = Some(self.ctrl_spawn()?);
 
         Ok(session)
@@ -649,6 +747,7 @@ impl Session {
             listener: None,
             bus: None,
             ctrl: None,
+            mock: false,
         }
     }
 
@@ -733,6 +832,47 @@ impl Session {
             }
         }
     }
+
+    /// Wait for session controller to exit, serving the systemd mock
+    ///
+    /// Run the event loop of the systemd service mock while waiting for the
+    /// session controller to exit. Then tear down the message broker and
+    /// forward the exit code of the session controller to the caller.
+    ///
+    /// If the message broker exits before the session controller, a warning
+    /// is triggered but the session controller is still monitored. The
+    /// supervision loop tears the message broker down when the session
+    /// controller exits, so the children are not signalled again when this
+    /// object is dropped.
+    pub fn wait_mock(mut self) -> Result<(), u8> {
+        let launcher_pid = self.bus.as_ref().map(|v| v.id() as i32).unwrap_or(-1);
+        let ctrl_pid = self.ctrl.as_ref().map(|v| v.id() as i32).unwrap_or(-1);
+
+        let mut status: i32 = 0;
+        let r = unsafe { session_mock_supervise(launcher_pid, ctrl_pid, &mut status) };
+        if r < 0 {
+            return Err(Cli::error_self(format_args!(
+                "waiting for sub-processes failed: {}",
+                r
+            )));
+        }
+
+        // The supervision loop reaped the session controller and already
+        // signalled the message broker. Forget both, so they are not
+        // signalled again when this object is dropped.
+        self.bus = None;
+        self.ctrl = None;
+
+        if libc::WIFEXITED(status) {
+            Err(libc::WEXITSTATUS(status) as u8)
+        } else if libc::WIFSIGNALED(status) {
+            Err(Cli::ERROR_SIGNAL + (libc::WTERMSIG(status) as u8))
+        } else {
+            Err(Cli::error_self(format_args!(
+                "session controller was terminated unexpectedly"
+            )))
+        }
+    }
 }
 
 // Implement process and file cleanup on drop
@@ -768,11 +908,412 @@ impl Drop for Session {
     }
 }
 
+/*
+ * dbus-daemon Compatibility Frontend
+ *
+ * When invoked as `dbus-daemon`, the session initiator acts as a drop-in
+ * replacement for the reference dbus-daemon(1) executable. It parses the
+ * dbus-daemon command-line, binds the listen socket from the configuration
+ * file itself, and serves the bus via the launcher with the systemd mock.
+ *
+ * This is what allows test harnesses like dbusmock (as used by mutter) or
+ * the flatpak test-suite to run without the reference implementation.
+ */
+
+struct DaemonConfig {
+    config_file: Option<std::ffi::OsString>,
+    system: bool,
+    fork: bool,
+    print_address: Option<i32>,
+    print_pid: Option<i32>,
+}
+
+type DaemonArgs<'a> = std::iter::Peekable<std::iter::Skip<std::slice::Iter<'a, std::ffi::OsString>>>;
+
+fn daemon_message(args: std::fmt::Arguments) {
+    <std::io::Stderr as std::io::Write>::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("dbus-daemon: {}\n", args),
+    ).expect("STDERR must be writable");
+}
+
+fn daemon_error(args: std::fmt::Arguments) -> u8 {
+    daemon_message(format_args!("ERROR: {}", args));
+    1
+}
+
+fn daemon_help() {
+    daemon_message(format_args!(
+        "Usage:\n        dbus-daemon [OPTIONS]\n\n\
+        Options:\n\
+        \x20     --config-file=FILE    Use the specified configuration file\n\
+        \x20     --session             Use the standard session configuration\n\
+        \x20     --system              Use the standard system configuration\n\
+        \x20     --fork                Fork and exit the parent process\n\
+        \x20     --nofork              Do not fork (default)\n\
+        \x20     --print-address[=FD]  Print the bus address to FD (default 1)\n\
+        \x20     --print-pid[=FD]      Print the daemon pid to FD (default 1)\n\
+        \x20     --version             Print the version and exit\n\
+        \x20     --help                Print this help and exit"
+    ));
+}
+
+// Parse the optional file-descriptor of `--print-address` and `--print-pid`.
+// Like dbus-daemon(1), it can also be passed as separate argument.
+fn daemon_parse_fd(value: Option<&str>, iter: &mut DaemonArgs) -> Result<i32, u8> {
+    let value = match value {
+        Some(v) => v,
+        None => match iter.peek().copied().and_then(|v| v.to_str()) {
+            Some(v) if !v.starts_with('-') => {
+                iter.next();
+                v
+            },
+            _ => return Ok(1),
+        },
+    };
+
+    value.parse::<i32>().ok().filter(|v| *v >= 0).ok_or_else(
+        || daemon_error(format_args!("Invalid file descriptor '{}'", value)),
+    )
+}
+
+fn daemon_parse(args: &[std::ffi::OsString]) -> Result<Option<DaemonConfig>, u8> {
+    let mut config = DaemonConfig {
+        config_file: None,
+        system: false,
+        fork: false,
+        print_address: None,
+        print_pid: None,
+    };
+
+    let mut iter = args.iter().skip(1).peekable();
+    while let Some(arg) = iter.next() {
+        let arg = arg.to_str().ok_or_else(
+            || daemon_error(format_args!("Invalid non-UTF8 argument")),
+        )?;
+        let (key, value) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg, None),
+        };
+
+        match (key, value) {
+            ("--config-file", Some(v)) => config.config_file = Some(v.into()),
+            ("--config-file", None) => {
+                config.config_file = Some(iter.next().cloned().ok_or_else(
+                    || daemon_error(format_args!("Option --config-file requires a value")),
+                )?);
+            },
+            ("--session", None) => config.system = false,
+            ("--system", None) => config.system = true,
+            ("--fork", None) => config.fork = true,
+            ("--nofork", None) => config.fork = false,
+            ("--print-address", v) => config.print_address = Some(daemon_parse_fd(v, &mut iter)?),
+            ("--print-pid", v) => config.print_pid = Some(daemon_parse_fd(v, &mut iter)?),
+            ("--nopidfile" | "--syslog" | "--nosyslog" | "--syslog-only", None) => {},
+            ("--version", None) => {
+                <std::io::Stdout as std::io::Write>::write_fmt(
+                    &mut std::io::stdout(),
+                    format_args!("dbus-daemon (dbus-broker-session)\n"),
+                ).expect("STDOUT must be writable");
+                return Ok(None);
+            },
+            ("--help", None) => {
+                daemon_help();
+                return Ok(None);
+            },
+            _ => return Err(daemon_error(format_args!("Unknown option '{}'", arg))),
+        }
+    }
+
+    Ok(Some(config))
+}
+
+// Split `<name ...>content</name>` off the start of `s`, returning the
+// content and the remainder after the element.
+fn daemon_xml_element<'a>(s: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let rest = s.strip_prefix('<')?.strip_prefix(name)?;
+    if !rest.starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) {
+        return None;
+    }
+
+    let open = rest.find('>')? + 1;
+    let close_tag = format!("</{}>", name);
+    let close = open + rest[open..].find(&close_tag)?;
+
+    Some((&rest[open..close], &rest[close + close_tag.len()..]))
+}
+
+// Minimal scan of a bus configuration file for the `<type>` and `<listen>`
+// elements. The full configuration is parsed by the launcher; this only
+// extracts what is needed to create the listen socket ourselves.
+fn daemon_scan_config(
+    path: &std::ffi::OsStr,
+) -> Result<(Option<String>, Vec<String>), u8> {
+    let content = std::fs::read_to_string(path).map_err(
+        |v| daemon_error(format_args!("Cannot read configuration file: {}", v)),
+    )?;
+
+    let xml_unescape = |s: &str| -> String {
+        s.trim()
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+    };
+
+    let mut bus_type = None;
+    let mut listens = Vec::new();
+    let mut rest = content.as_str();
+
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start..];
+
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            match comment.find("-->") {
+                Some(end) => rest = &comment[end + 3..],
+                None => break,
+            }
+        } else if let Some((v, remainder)) = daemon_xml_element(rest, "listen") {
+            listens.push(xml_unescape(v));
+            rest = remainder;
+        } else if let Some((v, remainder)) = daemon_xml_element(rest, "type") {
+            bus_type = Some(xml_unescape(v));
+            rest = remainder;
+        } else {
+            rest = &rest[1..];
+        }
+    }
+
+    Ok((bus_type, listens))
+}
+
+// Bind a listen address, as specified in a `<listen>` element. Returns the
+// listener, the bus address, and the socket path to unlink on exit.
+fn daemon_bind_listen(
+    listen: &str,
+) -> Result<(std::os::fd::OwnedFd, String, Option<String>), u8> {
+    if let Some(path) = listen.strip_prefix("unix:path=") {
+        let listener_fd = Config::db_listener(&path.to_string())?;
+        Ok((listener_fd, listen.to_string(), Some(path.to_string())))
+    } else if let Some(dir) = listen
+        .strip_prefix("unix:tmpdir=")
+        .or_else(|| listen.strip_prefix("unix:dir="))
+    {
+        let path = format!("{}/dbus-{}", dir, Config::db_address_suffix());
+        let listener_fd = Config::db_listener(&path)?;
+        Ok((listener_fd, format!("unix:path={}", path), Some(path)))
+    } else if let Some(name) = listen.strip_prefix("unix:abstract=") {
+        let addr = <
+            std::os::unix::net::SocketAddr as std::os::linux::net::SocketAddrExt
+        >::from_abstract_name(name).map_err(
+            |v| daemon_error(format_args!("Invalid abstract socket name '{}': {}", name, v)),
+        )?;
+        let listener = std::os::unix::net::UnixListener::bind_addr(&addr).map_err(
+            |v| daemon_error(format_args!("Cannot create listener socket '{}': {}", listen, v)),
+        )?;
+        Ok((Config::listener_fd(listener)?, listen.to_string(), None))
+    } else {
+        Err(daemon_error(format_args!("Unsupported listen address '{}'", listen)))
+    }
+}
+
+// Daemonize like dbus-daemon(1) does with `--fork`. The parent waits for the
+// child to write to the returned pipe, then exits successfully. If the child
+// exits without doing so, the parent fails.
+fn daemon_fork() -> Result<std::os::fd::OwnedFd, u8> {
+    unsafe {
+        let mut fds: [libc::c_int; 2] = [-1, -1];
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) < 0 {
+            return Err(daemon_error(format_args!(
+                "Cannot create pipe: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let pid = libc::fork();
+        if pid < 0 {
+            let e = std::io::Error::last_os_error();
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            return Err(daemon_error(format_args!("Cannot fork: {}", e)));
+        }
+
+        if pid > 0 {
+            libc::close(fds[1]);
+
+            let mut buf: [u8; 1] = [0];
+            let n = loop {
+                let n = libc::read(fds[0], buf.as_mut_ptr() as *mut libc::c_void, 1);
+                if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break n;
+                }
+            };
+
+            std::process::exit(if n == 1 { 0 } else { 1 });
+        }
+
+        libc::close(fds[0]);
+        Ok(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[1]))
+    }
+}
+
+// Take over a file-descriptor passed via `--print-address=FD` or
+// `--print-pid=FD`. It is duplicated with FD_CLOEXEC set, so neither the
+// launcher nor any service inherits it, since callers wait for EOF on it.
+fn daemon_take_fd(fd: i32) -> Result<std::os::fd::OwnedFd, u8> {
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    borrowed.try_clone_to_owned().map_err(
+        |v| daemon_error(format_args!("Invalid file descriptor {}: {}", fd, v)),
+    )
+}
+
+// Redirect the standard streams to `/dev/null`, like dbus-daemon(1) does
+// when it forks. Otherwise, the daemon and all its sub-processes would keep
+// the pipes of the caller open.
+fn daemon_detach_stdio() -> Result<(), u8> {
+    let null = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null").map_err(
+        |v| daemon_error(format_args!("Cannot open /dev/null: {}", v)),
+    )?;
+    let null = <std::fs::File as std::os::fd::AsRawFd>::as_raw_fd(&null);
+    let n = if std::env::var_os("DBUS_DEBUG_OUTPUT").is_some() { 2 } else { 3 };
+
+    for fd in 0..n {
+        if unsafe { libc::dup2(null, fd) } < 0 {
+            return Err(daemon_error(format_args!(
+                "Cannot redirect standard streams: {}",
+                std::io::Error::last_os_error(),
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn daemon_write_fd(fd: std::os::fd::OwnedFd, data: &str) -> Result<(), u8> {
+    <std::fs::File as std::io::Write>::write_all(&mut std::fs::File::from(fd), data.as_bytes()).map_err(
+        |v| daemon_error(format_args!("Cannot write to file descriptor: {}", v)),
+    )
+}
+
+fn daemon_run(args: &[std::ffi::OsString]) -> Result<(), u8> {
+    let config = match daemon_parse(args)? {
+        Some(v) => v,
+        None => return Ok(()),
+    };
+
+    // Without an explicit configuration, dbus-daemon uses the standard
+    // session or system configuration.
+    let config_file: std::ffi::OsString = match config.config_file {
+        Some(v) => v,
+        None if config.system => "/usr/share/dbus-1/system.conf".into(),
+        None => "/usr/share/dbus-1/session.conf".into(),
+    };
+
+    let print_address = config.print_address.map(daemon_take_fd).transpose()?;
+    let print_pid = config.print_pid.map(daemon_take_fd).transpose()?;
+    for fd in [config.print_address, config.print_pid].into_iter().flatten() {
+        if fd > 2 {
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    let (bus_type, listens) = daemon_scan_config(&config_file)?;
+    let listen = listens.first().ok_or_else(
+        || daemon_error(format_args!("No listen address in the configuration")),
+    )?;
+    if listens.len() > 1 {
+        daemon_message(format_args!(
+            "WARNING: Multiple listen addresses are not supported, using the first"
+        ));
+    }
+    let system = config.system || bus_type.as_deref() == Some("system");
+
+    // The socket must exist before the address or pid is printed, since
+    // callers rely on that.
+    let (listener_fd, address, unlink) = daemon_bind_listen(listen)?;
+
+    let sync = if config.fork {
+        let sync = daemon_fork()?;
+        daemon_detach_stdio()?;
+        Some(sync)
+    } else {
+        None
+    };
+
+    // The launcher must use the new bus as its regular bus, so it does not
+    // require an ambient bus in constrained environments. Note that this
+    // must not use `Command::env()`, since any explicit environment
+    // modification makes the rust implementation ignore the `setenv()`
+    // calls of the pre-exec hooks.
+    if system {
+        std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", &address);
+    } else {
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address);
+    }
+
+    let launcher = Config::bus_spawn(
+        std::ffi::OsStr::new("dbus-broker-launch"),
+        if system { "system" } else { "user" },
+        Some(&config_file),
+        listener_fd,
+    )?;
+
+    let mut session = Session {
+        listener: unlink,
+        bus: Some(launcher),
+        ctrl: None,
+        mock: Config::mock_boot(&address, system, Some(&config_file)),
+    };
+
+    // At this point, the socket is bound, and the systemd mock is up, so
+    // the bus is fully usable.
+    if let Some(fd) = print_address {
+        daemon_write_fd(fd, &format!("{}\n", address))?;
+    }
+    if let Some(fd) = print_pid {
+        daemon_write_fd(fd, &format!("{}\n", std::process::id()))?;
+    }
+    if let Some(fd) = sync {
+        daemon_write_fd(fd, "\n")?;
+    }
+
+    // Serve the systemd mock and supervise the launcher, until the bus is
+    // torn down via SIGTERM/SIGINT, or the launcher exits.
+    if session.mock {
+        return session.wait_mock();
+    }
+
+    // Without the systemd mock, just wait for the launcher to exit.
+    if let Some(mut launcher) = session.bus.take() {
+        let _ = launcher.wait();
+    }
+    Err(1)
+}
+
 /// Session Initiation Main Entry
 ///
 /// This is the main entry point of the `dbus-broker-session` program. It is
 /// wrapped by a C stub that directly calls this function from `int main()`.
 pub fn run(args: &[*mut u8]) -> i32 {
+    // Convert the command-line arguments.
+    let osargs: Vec<std::ffi::OsString> = args.iter().map(
+        |v| unsafe {
+            let cstr = std::ffi::CStr::from_ptr(*v as *const std::ffi::c_char);
+            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(cstr.to_bytes()).to_owned()
+        },
+    ).collect();
+
+    // Dispatch on the invocation name, to provide the dbus-daemon
+    // compatibility frontend.
+    let name = osargs.first().and_then(|v| std::path::Path::new(v).file_name());
+    if name == Some(std::ffi::OsStr::new("dbus-daemon")) {
+        return match daemon_run(&osargs) {
+            Ok(()) => 0,
+            Err(v) => v.into(),
+        };
+    }
+
     // Clear possible leftovers from other sessions.
     std::env::remove_var("DBUS_SESSION_BUS_PID");
     std::env::remove_var("DBUS_SESSION_BUS_WINDOWID");
@@ -796,7 +1337,12 @@ pub fn run(args: &[*mut u8]) -> i32 {
     };
 
     // Wait for the session controller to exit.
-    match session.wait() {
+    let r = if session.mock {
+        session.wait_mock()
+    } else {
+        session.wait()
+    };
+    match r {
         Ok(_) => {},
         Err(v) => return v.into(),
     }
