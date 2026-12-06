@@ -448,8 +448,8 @@ impl Config {
         Ok((handle, None))
     }
 
-    // Create a random bus address for dbus-broker.
-    fn db_address() -> String {
+    // Create a random socket-name suffix, like dbus-daemon(1) does.
+    fn db_address_suffix() -> String {
         let random: &[u8; 16] = unsafe {
             let p = libc::getauxval(libc::AT_RANDOM) as *const [u8; 16];
             assert!(!p.is_null());
@@ -457,7 +457,7 @@ impl Config {
         };
 
         format!(
-            "/tmp/dbus-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             random[0],
             random[1],
             random[2],
@@ -469,12 +469,24 @@ impl Config {
         )
     }
 
+    // Create a random bus address for dbus-broker.
+    fn db_address() -> String {
+        format!("/tmp/dbus-{}", Self::db_address_suffix())
+    }
+
     // Create the listener socket for dbus-broker, using a random bus address.
     fn db_listener(addr: &String) -> Result<std::os::fd::OwnedFd, u8> {
         let listener = std::os::unix::net::UnixListener::bind(addr).map_err(
             |v| Cli::error_self(format_args!("Cannot create listener socket {}: {}", addr, v)),
         )?;
 
+        Self::listener_fd(listener)
+    }
+
+    // Turn a listener socket into a file-descriptor inherited by the launcher.
+    fn listener_fd(
+        listener: std::os::unix::net::UnixListener,
+    ) -> Result<std::os::fd::OwnedFd, u8> {
         let fd = unsafe {
             <
                     std::os::fd::OwnedFd as std::os::fd::FromRawFd
@@ -496,27 +508,29 @@ impl Config {
         Ok(fd)
     }
 
-    // Spawn dbus-broker and perform initial setup routines.
-    fn db_spawn(&self) -> Result<(std::process::Child, Option<String>), u8> {
-        // Assemble the dbus-broker-launch cmdline.
-        let arg0_default: std::ffi::OsString = "dbus-broker-launch".to_string().into();
-        let arg0 = self.dbus_broker.as_ref().unwrap_or(&arg0_default);
+    // Spawn the dbus-broker launcher on a pre-bound listener socket.
+    //
+    // The listener socket is passed to the launcher as if it was
+    // socket-activated by systemd, via `LISTEN_FDS` and friends.
+    fn bus_spawn(
+        arg0: &std::ffi::OsStr,
+        scope: &str,
+        config_file: Option<&std::ffi::OsStr>,
+        listener_fd: std::os::fd::OwnedFd,
+    ) -> Result<std::process::Child, u8> {
         let mut cmd = std::process::Command::new(arg0);
 
         cmd.arg("--audit");
-        cmd.arg("--scope=user");
+        cmd.arg("--scope");
+        cmd.arg(scope);
 
-        if let Some(config_file) = self.config_file.as_ref() {
+        if let Some(config_file) = config_file {
             cmd.arg("--config-file");
             cmd.arg(config_file);
         }
 
         // Ensure the message broker is terminated on failure.
         Self::pdeathsig_sigterm(&mut cmd);
-
-        // Create the listener socket and clear FD_CLOEXEC.
-        let addr = Self::db_address();
-        let listener_fd = Self::db_listener(&addr)?;
 
         // Ensure `LISTEN_PID` is set to the child pid. This requires
         // allocations and `libc::setenv()` calls after `fork(2)`, but there
@@ -600,6 +614,19 @@ impl Config {
         let handle = cmd.spawn().map_err(
             |v| Cli::error_self(format_args!("Cannot execute dbus-broker launcher: {}", v)),
         )?;
+
+        Ok(handle)
+    }
+
+    // Spawn dbus-broker and perform initial setup routines.
+    fn db_spawn(&self) -> Result<(std::process::Child, Option<String>), u8> {
+        let arg0 = self.dbus_broker.as_deref().unwrap_or(std::ffi::OsStr::new("dbus-broker-launch"));
+
+        // Create the listener socket and clear FD_CLOEXEC.
+        let addr = Self::db_address();
+        let listener_fd = Self::db_listener(&addr)?;
+
+        let handle = Self::bus_spawn(arg0, "user", self.config_file.as_deref(), listener_fd)?;
 
         // Set bus address for all following processes.
         std::env::set_var(
