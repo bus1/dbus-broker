@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: D-Bus Broker Developers
 option('apparmor', type: 'boolean', value: false, description: 'AppArmor support')
 option('audit', type: 'boolean', value: false, description: 'Audit support')
+option('compat-symlinks', type: 'boolean', value: false, description: 'Install dbus-daemon and dbus-run-session compatibility symlinks')
 option('docs', type: 'boolean', value: false, description: 'Build documentation')
 option('doctest', type: 'boolean', value: false, description: 'Test code of documentation')
 option('launcher', type: 'boolean', value: true, description: 'Build compatibility launcher')
