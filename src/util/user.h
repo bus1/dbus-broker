@@ -98,20 +98,33 @@ int user_charge(User *user, UserCharge *charge, User *actor, size_t slot, unsign
 
 /* registry */
 
+/*
+ * Return malloc'd message bytes to kernel when usage halves from
+ * a peak of at least this much.
+ */
+#define USER_TRIM_FLOOR_DEFAULT (UINT64_C(8) * 1024 * 1024)
+
 struct UserRegistry {
         Log *log;
         CRBTree user_tree;
         size_t n_slots;
         unsigned int *maxima;
+
+        uint64_t n_bytes; /* bytes currently charged */
+        uint64_t n_bytes_peak; /* peak of n_bytes since last trim decision */
+        uint64_t trim_floor; /* minimum peak for a trim to be worthwhile */
+        bool trim_pending;
 };
 
 #define USER_REGISTRY_NULL {                                                    \
                 .user_tree = C_RBTREE_INIT,                                     \
+                .trim_floor = USER_TRIM_FLOOR_DEFAULT,                          \
         }
 
 int user_registry_init(UserRegistry *registry, Log *log, size_t n_slots, const unsigned int *maxima);
 void user_registry_deinit(UserRegistry *registry);
 int user_registry_ref_user(UserRegistry *registry, User **userp, uid_t uid);
+bool user_registry_take_trim(UserRegistry *registry);
 
 /* inline helpers */
 

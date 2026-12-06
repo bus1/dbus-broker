@@ -97,6 +97,24 @@ static int user_usage_compare(CRBTree *tree, void *k, CRBNode *rb) {
         return 0;
 }
 
+static void user_registry_charge_bytes(UserRegistry *registry, unsigned int amount) {
+        registry->n_bytes += amount;
+        if (registry->n_bytes > registry->n_bytes_peak)
+                registry->n_bytes_peak = registry->n_bytes;
+}
+
+static void user_registry_discharge_bytes(UserRegistry *registry, unsigned int amount) {
+        c_assert(registry->n_bytes >= amount);
+        registry->n_bytes -= amount;
+
+        /* usage has halved from peak -- flag to later trim. */
+        if (registry->n_bytes * 2 <= registry->n_bytes_peak) {
+                if (registry->trim_floor && registry->n_bytes_peak >= registry->trim_floor)
+                        registry->trim_pending = true;
+                registry->n_bytes_peak = registry->n_bytes;
+        }
+}
+
 /**
  * user_charge_init() - initialize charge object
  * @charge:     charge object to initialize
@@ -119,6 +137,9 @@ void user_charge_deinit(UserCharge *charge) {
         if (charge->usage) {
                 charge->usage->user->slots[charge->slot].n += charge->charge;
                 charge->usage->slots[charge->slot] -= charge->charge;
+
+                if (charge->slot == USER_SLOT_BYTES)
+                        user_registry_discharge_bytes(charge->usage->user->registry, charge->charge);
 
                 charge->usage = user_usage_unref(charge->usage);
                 charge->slot = 0;
@@ -332,6 +353,9 @@ int user_charge(User *user, UserCharge *charge, User *actor, size_t slot, unsign
         *usage_slot += amount;
         charge->charge += amount;
 
+        if (slot == USER_SLOT_BYTES)
+                user_registry_charge_bytes(user->registry, amount);
+
         if (!charge->usage) {
                 charge->slot = slot;
                 charge->usage = usage;
@@ -442,4 +466,21 @@ int user_registry_ref_user(UserRegistry *registry, User **userp, uid_t uid) {
 
         *userp = user;
         return 0;
+}
+
+/**
+ * user_registry_take_trim() - consume a pending heap-trim request
+ * @registry:           user registry to operate on
+ *
+ * Checks whether the registry has decided (since the last call) that enough
+ * charged bytes have been released to make trimming the allocator worthwhile.
+ * If so, the flag is cleared. The caller is expected to perform malloc_trim.
+ *
+ * Return: true iff a trim is due.
+ */
+bool user_registry_take_trim(UserRegistry *registry) {
+        bool pending = registry->trim_pending;
+
+        registry->trim_pending = false;
+        return pending;
 }
