@@ -257,9 +257,14 @@ if use_launcher
                 'dbus-broker-session',
                 [
                         'session/main.c',
+                        'session/mock.c',
                 ],
                 dependencies: [
                         dep_bus,
+                        dep_cini,
+                        dep_cshquote,
+                        dep_cstdaux,
+                        dep_libsystemd,
                 ],
                 install: true,
                 link_depends: [

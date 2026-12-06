@@ -8,6 +8,19 @@
 
 use libc;
 
+extern "C" {
+    fn session_mock_boot(
+        bus_address: *const libc::c_char,
+        system_bus: bool,
+        config_file: *const libc::c_char,
+    ) -> libc::c_int;
+    fn session_mock_supervise(
+        launcher_pid: libc::c_int,
+        controller_pid: libc::c_int,
+        wait_status: *mut libc::c_int,
+    ) -> libc::c_int;
+}
+
 /// Command-line Interface
 ///
 /// This structure provides all command-line handling, which currently means
@@ -40,6 +53,7 @@ pub struct Session {
     listener: Option<String>,
     bus: Option<std::process::Child>,
     ctrl: Option<std::process::Child>,
+    mock: bool,
 }
 
 impl Cli {
@@ -626,14 +640,14 @@ impl Config {
         let addr = Self::db_address();
         let listener_fd = Self::db_listener(&addr)?;
 
+        // The launcher must use the new bus as its regular bus, so it does
+        // not require an ambient session bus in constrained environments.
+        // Note that this must not use `Command::env()`, since any explicit
+        // environment modification makes the rust implementation ignore the
+        // `setenv()` calls of the pre-exec hooks.
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", addr));
+
         let handle = Self::bus_spawn(arg0, "user", self.config_file.as_deref(), listener_fd)?;
-
-        // Set bus address for all following processes.
-        std::env::set_var(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={}", addr),
-        );
-
         Ok((handle, Some(addr)))
     }
 
@@ -647,6 +661,44 @@ impl Config {
         )?;
 
         Ok(handle)
+    }
+
+    // Boot the systemd service mock on the given bus.
+    //
+    // The launcher requires an org.freedesktop.systemd1 service on its
+    // regular bus for service activation. Without an ambient session bus,
+    // we provide a mock on the new bus ourselves. This must happen before
+    // the session controller is spawned, so no activation can race the
+    // name acquisition.
+    fn mock_boot(address: &str, system: bool, config_file: Option<&std::ffi::OsStr>) -> bool {
+        let address = std::ffi::CString::new(address);
+        let config_file = config_file.map(
+            |v| std::ffi::CString::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::as_bytes(v)),
+        ).transpose();
+        let (address, config_file) = match (address, config_file) {
+            (Ok(a), Ok(c)) => (a, c),
+            _ => {
+                Cli::warning(format_args!("Invalid argument for systemd service mock"));
+                return false;
+            },
+        };
+
+        let r = unsafe {
+            session_mock_boot(
+                address.as_ptr(),
+                system,
+                config_file.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            )
+        };
+        if r < 0 {
+            Cli::warning(format_args!(
+                "Cannot provide systemd service mock: {}",
+                std::io::Error::from_raw_os_error(-r),
+            ));
+            false
+        } else {
+            true
+        }
     }
 
     /// Initiate a new session
@@ -664,6 +716,15 @@ impl Config {
             };
         session.listener = listener;
         session.bus = Some(bus);
+
+        if let Some(addr) = session.listener.as_ref() {
+            session.mock = Self::mock_boot(
+                &format!("unix:path={}", addr),
+                false,
+                self.config_file.as_deref(),
+            );
+        }
+
         session.ctrl = Some(self.ctrl_spawn()?);
 
         Ok(session)
@@ -676,6 +737,7 @@ impl Session {
             listener: None,
             bus: None,
             ctrl: None,
+            mock: false,
         }
     }
 
@@ -760,6 +822,47 @@ impl Session {
             }
         }
     }
+
+    /// Wait for session controller to exit, serving the systemd mock
+    ///
+    /// Run the event loop of the systemd service mock while waiting for the
+    /// session controller to exit. Then tear down the message broker and
+    /// forward the exit code of the session controller to the caller.
+    ///
+    /// If the message broker exits before the session controller, a warning
+    /// is triggered but the session controller is still monitored. The
+    /// supervision loop tears the message broker down when the session
+    /// controller exits, so the children are not signalled again when this
+    /// object is dropped.
+    pub fn wait_mock(mut self) -> Result<(), u8> {
+        let launcher_pid = self.bus.as_ref().map(|v| v.id() as i32).unwrap_or(-1);
+        let ctrl_pid = self.ctrl.as_ref().map(|v| v.id() as i32).unwrap_or(-1);
+
+        let mut status: i32 = 0;
+        let r = unsafe { session_mock_supervise(launcher_pid, ctrl_pid, &mut status) };
+        if r < 0 {
+            return Err(Cli::error_self(format_args!(
+                "waiting for sub-processes failed: {}",
+                r
+            )));
+        }
+
+        // The supervision loop reaped the session controller and already
+        // signalled the message broker. Forget both, so they are not
+        // signalled again when this object is dropped.
+        self.bus = None;
+        self.ctrl = None;
+
+        if libc::WIFEXITED(status) {
+            Err(libc::WEXITSTATUS(status) as u8)
+        } else if libc::WIFSIGNALED(status) {
+            Err(Cli::ERROR_SIGNAL + (libc::WTERMSIG(status) as u8))
+        } else {
+            Err(Cli::error_self(format_args!(
+                "session controller was terminated unexpectedly"
+            )))
+        }
+    }
 }
 
 // Implement process and file cleanup on drop
@@ -823,7 +926,12 @@ pub fn run(args: &[*mut u8]) -> i32 {
     };
 
     // Wait for the session controller to exit.
-    match session.wait() {
+    let r = if session.mock {
+        session.wait_mock()
+    } else {
+        session.wait()
+    };
+    match r {
         Ok(_) => {},
         Err(v) => return v.into(),
     }
