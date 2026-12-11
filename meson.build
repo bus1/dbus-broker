@@ -130,6 +130,14 @@ if use_launcher
 endif
 
 #
+# Config: malloc-trim
+#
+
+if cc.has_function('malloc_trim', prefix: '#include <malloc.h>')
+        add_project_arguments('-DHAVE_MALLOC_TRIM=1', language: 'c')
+endif
+
+#
 # Config: reference-test
 #
 

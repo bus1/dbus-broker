@@ -9,7 +9,7 @@
 #include <c-stdaux.h>
 #include <signal.h>
 #include <stdlib.h>
-#ifdef __GLIBC__
+#ifdef HAVE_MALLOC_TRIM
 #  include <malloc.h>
 #endif
 #include <sys/epoll.h>
@@ -164,7 +164,7 @@ static void broker_maybe_trim(Broker *broker) {
         if (!user_registry_take_trim(&broker->bus.users))
                 return;
 
-#ifdef __GLIBC__
+#ifdef HAVE_MALLOC_TRIM
         malloc_trim(0);
 #endif
 }
