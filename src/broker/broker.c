@@ -9,6 +9,9 @@
 #include <c-stdaux.h>
 #include <signal.h>
 #include <stdlib.h>
+#ifdef HAVE_MALLOC_TRIM
+#  include <malloc.h>
+#endif
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -157,6 +160,15 @@ Broker *broker_free(Broker *broker) {
         return NULL;
 }
 
+static void broker_maybe_trim(Broker *broker) {
+        if (!user_registry_take_trim(&broker->bus.users))
+                return;
+
+#ifdef HAVE_MALLOC_TRIM
+        malloc_trim(0);
+#endif
+}
+
 int broker_run(Broker *broker) {
         sigset_t signew, sigold;
         int r, k;
@@ -181,6 +193,8 @@ int broker_run(Broker *broker) {
                         r = MAIN_FAILED;
                 else
                         r = error_fold(r);
+
+                broker_maybe_trim(broker);
         } while (!r);
 
         peer_registry_flush(&broker->bus.peers);
