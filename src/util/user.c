@@ -109,7 +109,7 @@ static void user_registry_discharge_bytes(UserRegistry *registry, unsigned int a
 
         /* usage has halved from peak -- flag to later trim. */
         if (registry->n_bytes * 2 <= registry->n_bytes_peak) {
-                if (registry->trim_floor && registry->n_bytes_peak >= registry->trim_floor)
+                if (registry->n_bytes_peak >= USER_TRIM_FLOOR)
                         registry->trim_pending = true;
                 registry->n_bytes_peak = registry->n_bytes;
         }

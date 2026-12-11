@@ -132,74 +132,74 @@ static void test_overflow(void) {
 }
 
 static void test_trim(void) {
+        const unsigned int floor_bytes = (unsigned int)USER_TRIM_FLOOR;
         UserRegistry registry;
         User *entry;
-        UserCharge charge1, charge2, charge3;
+        UserCharge charge1, charge2;
         int r;
 
-        r = user_registry_init(&registry, NULL, _USER_SLOT_N, (unsigned int[]){ 1024, 1024, 1024, 1024, 1024 });
+        r = user_registry_init(&registry, NULL, _USER_SLOT_N, (unsigned int[]){ 2 * floor_bytes, 1024, 1024, 1024, 1024 });
         c_assert(!r);
-        /* custom trim floor (for this test). */
-        registry.trim_floor = 512;
 
         r = user_registry_ref_user(&registry, &entry, 1);
         c_assert(!r);
 
         user_charge_init(&charge1);
         user_charge_init(&charge2);
-        user_charge_init(&charge3);
 
-        r = user_charge(entry, &charge1, NULL, USER_SLOT_BYTES, 512);
+        /* peak below the floor: halving doesn't trim */
+        r = user_charge(entry, &charge1, NULL, USER_SLOT_BYTES, floor_bytes / 2);
         c_assert(!r);
-        r = user_charge(entry, &charge2, NULL, USER_SLOT_BYTES, 256);
+        r = user_charge(entry, &charge2, NULL, USER_SLOT_BYTES, floor_bytes / 4);
         c_assert(!r);
-        r = user_charge(entry, &charge3, NULL, USER_SLOT_BYTES, 256);
-        c_assert(!r);
-        c_assert(registry.n_bytes == 1024);
-        c_assert(registry.n_bytes_peak == 1024);
+        c_assert(registry.n_bytes == 3 * floor_bytes / 4);
+        c_assert(registry.n_bytes_peak == 3 * floor_bytes / 4);
         c_assert(!user_registry_take_trim(&registry));
 
-        /* 1024 -> 512: halved, peak >= floor: trim. */
+        /* 3/4 floor -> 1/4 floor: no trim */
         user_charge_deinit(&charge1);
-        c_assert(registry.n_bytes == 512);
-        c_assert(registry.n_bytes_peak == 512);
-        c_assert(user_registry_take_trim(&registry));
+        c_assert(registry.n_bytes == floor_bytes / 4);
+        c_assert(registry.n_bytes_peak == floor_bytes / 4);
         c_assert(!user_registry_take_trim(&registry));
 
-        /* 512 -> 256: halved; trim. */
+        /* 1/4 floor -> 0: no trim */
         user_charge_deinit(&charge2);
-        c_assert(registry.n_bytes == 256);
-        c_assert(registry.n_bytes_peak == 256);
-        c_assert(user_registry_take_trim(&registry));
-
-        /* 256 -> 0: halved, but peak < floor: no trim */
-        user_charge_deinit(&charge3);
         c_assert(registry.n_bytes == 0);
         c_assert(registry.n_bytes_peak == 0);
         c_assert(!user_registry_take_trim(&registry));
+
+        r = user_charge(entry, &charge1, NULL, USER_SLOT_BYTES, floor_bytes);
+        c_assert(!r);
+        r = user_charge(entry, &charge2, NULL, USER_SLOT_BYTES, floor_bytes);
+        c_assert(!r);
+        c_assert(registry.n_bytes == 2 * floor_bytes);
+        c_assert(registry.n_bytes_peak == 2 * floor_bytes);
+        c_assert(!user_registry_take_trim(&registry));
+
+        /* 2x floor -> floor: trim. */
+        user_charge_deinit(&charge1);
+        c_assert(registry.n_bytes == floor_bytes);
+        c_assert(registry.n_bytes_peak == floor_bytes);
+        c_assert(user_registry_take_trim(&registry));
+        c_assert(!user_registry_take_trim(&registry));
+
+        /* floor -> 0: trim. */
+        user_charge_deinit(&charge2);
+        c_assert(registry.n_bytes == 0);
+        c_assert(registry.n_bytes_peak == 0);
+        c_assert(user_registry_take_trim(&registry));
 
         /* doesn't go below half */
-        r = user_charge(entry, &charge1, NULL, USER_SLOT_BYTES, 600);
+        r = user_charge(entry, &charge1, NULL, USER_SLOT_BYTES, floor_bytes + floor_bytes / 2);
         c_assert(!r);
-        r = user_charge(entry, &charge2, NULL, USER_SLOT_BYTES, 400);
+        r = user_charge(entry, &charge2, NULL, USER_SLOT_BYTES, floor_bytes / 2);
         c_assert(!r);
         user_charge_deinit(&charge2);
-        c_assert(registry.n_bytes == 600);
-        c_assert(registry.n_bytes_peak == 1000);
+        c_assert(registry.n_bytes == floor_bytes + floor_bytes / 2);
+        c_assert(registry.n_bytes_peak == 2 * floor_bytes);
         c_assert(!user_registry_take_trim(&registry));
         user_charge_deinit(&charge1);
         c_assert(user_registry_take_trim(&registry));
-
-        /* floor of 0 = trim disabled */
-        registry.trim_floor = 0;
-        r = user_charge(entry, &charge1, NULL, USER_SLOT_BYTES, 1024);
-        c_assert(!r);
-        c_assert(registry.n_bytes_peak == 1024);
-        user_charge_deinit(&charge1);
-        c_assert(registry.n_bytes == 0);
-        c_assert(registry.n_bytes_peak == 0);
-        c_assert(!user_registry_take_trim(&registry));
-        registry.trim_floor = 512;
 
         r = user_charge(entry, &charge1, NULL, USER_SLOT_FDS, 1000);
         c_assert(!r);

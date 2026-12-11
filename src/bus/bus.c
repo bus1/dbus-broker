@@ -26,8 +26,7 @@ int bus_init(Bus *bus,
              unsigned int max_bytes,
              unsigned int max_fds,
              unsigned int max_matches,
-             unsigned int max_objects,
-             uint64_t trim_floor) {
+             unsigned int max_objects) {
         unsigned int maxima[] = { max_bytes, max_fds, max_matches, max_objects };
         void *random;
         int r;
@@ -50,8 +49,6 @@ int bus_init(Bus *bus,
         r = user_registry_init(&bus->users, log, _USER_SLOT_N, maxima);
         if (r)
                 return error_fold(r);
-
-        bus->users.trim_floor = trim_floor;
 
         return 0;
 }

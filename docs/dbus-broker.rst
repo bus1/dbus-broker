@@ -71,10 +71,6 @@ is not listed here, the broker will deny startup and exit with an error.
 --max-objects=OBJECTS           maximum total number of names, peers, pending
                                 replies, etc each user may allocate in the
                                 broker (**Default**: 16k)
---trim-floor=BYTES              return freed message memory to the kernel
-                                once the total bytes charged to all users
-                                drops to half of a peak of at least BYTES.
-                                0 disables trimming (**Default**: 8 MiB)
 
 CONTROLLER
 ==========
