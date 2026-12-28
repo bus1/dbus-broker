@@ -1338,6 +1338,17 @@ static int launcher_connect(Launcher *launcher) {
                         return error_origin(r);
         }
 
+        /*
+         * By default, sd-bus flushes a bus when the event loop exits. If the
+         * broker is gone before it accepted this connection, the flush blocks
+         * until the authentication times out, since the listening socket is
+         * still open. We close the bus in launcher_free(), and nothing that is
+         * still queued matters once the broker is gone.
+         */
+        r = sd_bus_set_close_on_exit(launcher->bus_regular, false);
+        if (r < 0)
+                return error_origin(r);
+
         return 0;
 }
 
