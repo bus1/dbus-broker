@@ -65,6 +65,44 @@ test_fdstream = executable('test-fdstream', sources: ['test-fdstream.c'], kwargs
 test_lifetime = executable('test-lifetime', sources: ['test-lifetime.c'], kwargs: test_kwargs)
 test_matches = executable('test-matches', sources: ['test-matches.c'], kwargs: test_kwargs)
 
+if use_launcher
+        # The launcher runs the broker from BINDIR. Make it use the one that was
+        # just built, so this works without installing anything.
+        exe_test_launcher = executable(
+                'test-dbus-broker-launch',
+                files(
+                        '../../src/launch/launcher.c',
+                        '../../src/launch/main.c',
+                        '../../src/launch/service.c',
+                ),
+                c_args: [
+                        '-UBINDIR',
+                        '-DBINDIR="' + import('fs').parent(exe_dbus_broker.full_path()) + '"',
+                ],
+                dependencies: [
+                        dep_bus,
+                        dep_cini,
+                        dep_crbtree,
+                        dep_cshquote,
+                        dep_cstdaux,
+                        dep_libsystemd,
+                ],
+                link_depends: [
+                        exe_dbus_broker,
+                ],
+        )
+
+        test_launcher = executable('test-launcher', sources: ['test-launcher.c'], kwargs: test_kwargs)
+        test(
+                'Launcher Shutdown',
+                test_launcher,
+                env: ['DBUS_BROKER_TEST_LAUNCHER=' + exe_test_launcher.full_path()],
+                depends: [exe_test_launcher],
+                suite: 'launcher',
+                timeout: 60,
+        )
+endif
+
 suites = [
         { 'suite': 'dbus-broker', 'env': ['DBUS_BROKER_TEST_BROKER=' + exe_dbus_broker.full_path()]},
 ]
